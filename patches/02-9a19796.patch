@@ -1,0 +1,312 @@
+From 9a197960f5e4b60b425a8af0ae1bdef10ab9f816 Mon Sep 17 00:00:00 2001
+From: YFmika-dot <326112643+YFmika-dot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 03:45:59 +0800
+Subject: [PATCH] fix: route divine social feed through real localities
+
+---
+ src/Game/AI/gameplay.js          | 25 ++++++++++++++---------
+ src/Game/GameUI/rostraSearch.jsx | 30 +++++++++++++++------------
+ src/runtime/livingFeed.test.js   | 35 ++++++++++++++++++++++++++++++++
+ src/runtime/livingWorld.js       | 26 +++++++++++++++++++++++-
+ src/runtime/placeFeed.js         |  8 ++++++++
+ 5 files changed, 100 insertions(+), 24 deletions(-)
+ create mode 100644 src/runtime/livingFeed.test.js
+
+diff --git a/src/Game/AI/gameplay.js b/src/Game/AI/gameplay.js
+index d3ef4c7..3c630e1 100644
+--- a/src/Game/AI/gameplay.js
++++ b/src/Game/AI/gameplay.js
+@@ -526,7 +526,7 @@ import {
+ import { resolveInstitutionRecord } from "../../runtime/institutions.js";
+ import { buildOpenInstitutionalMandatesBlock, consumeEventInstitutionMandates } from "../../runtime/institutionalAuthority.js";
+ import { isDivinePlayer, DIVINE_PLAYER_RULE } from "../../runtime/divinePlayer.js";
+-import { livingClock,gameMinute,advanceLivingWorld,lifeContext,applyLifeUpdates,LIFE_RULES,CITY_RULES,cityContext,applyCityObservation,livingCityKey } from "../../runtime/livingWorld.js";
++import { livingClock,gameMinute,advanceLivingWorld,lifeContext,applyLifeUpdates,LIFE_RULES,CITY_RULES,cityContext,applyCityObservation,livingCityKey,chooseFeedLocality,livingFeedPosts } from "../../runtime/livingWorld.js";
+ import { advanceDivineExecution,divineExecutionPrompt } from "../../runtime/divineExecution.js";
+ import { advanceDivineSociety,societyPrompt } from "../../runtime/divineSociety.js";
+ import { divinePrompt } from "../../runtime/divineWorld.js";
+@@ -13301,7 +13301,7 @@ export const generatePlaceFeed = async ({ place, language: askedLanguage, signal
+   const campaignId = activeCampaignId();
+   const bundle = await readGameStateBundle({ force: true });
+   const world = normalizeWorldState(bundle.world);
+-  const variables = await buildTemplateVariables(bundle, { taskKey: "placeFeed" });
++  const variables = isDivinePlayer(bundle.game)&&world.livingWorld?.enabled?{}:await buildTemplateVariables(bundle, { taskKey: "placeFeed" });
+   const groupsOn = isActiveFeatureEnabled("groups");
+   const groupAreas = groupsOn ? world.groupAreas ?? {} : {};
+   // The map, indexed the way the lookup functions read it — built only for a
+@@ -13334,16 +13334,21 @@ export const generatePlaceFeed = async ({ place, language: askedLanguage, signal
+   });
+   if(isDivinePlayer(bundle.game)&&world.livingWorld?.enabled){
+     if(isSimulationBusy())throw Error("请等待回合结束");
+-    const location=shown.scope==="region"?shown.regionName:shown.polity;
+-    const nation=shown.polity||"未归属地区";
+-    const ctx=cityContext(world,location,nation,bundle.game);
++    const rawRegions=shown.scope==="global"||shown.scope==="country"?filterToRenderedRegions(await loadRegionCatalog().catch(()=>[]),world):[];
++    const rows=rawRegions.map(r=>({name:r.name,country:toCountryName(world.regionOwnershipOverrides?.[r.id]||r.country)||r.country}));
++    const locality=chooseFeedLocality(world,shown,bundle.game,rows);
++    const ctx=cityContext(world,locality.city,locality.country,bundle.game);
+     const evidence=(world.divineWorld?.acts||[]).filter(a=>a.visibility==="public"&&(!a.publicDate||compareGameDates(a.publicDate,bundle.game.gameDate)<=0)).slice(-8).map(a=>({date:a.date,location:a.location,effects:a.effects.map(e=>e.fact)}));
+-    const raw=await callAI(CITY_RULES+"\n地区范围："+shown.scope+"；用"+language+"书写动态。\n"+JSON.stringify({...ctx,publicDivineEvidence:evidence,placeDetails:describePlaceFeedPlace({place:shown,region,country,groupsOn})}),[{role:"user",parts:[{text:"生成这一地区的居民与动态，保留持续身份。"}]}],{languageMode:"none",maxTokens:12000,signal,logLabel:"持续居民动态"});
+-    const parsed=JSON.parse(String(typeof raw==="string"?raw:raw?.rawText).trim().replace(/^```(?:json)?\s*/i,"").replace(/\s*```$/,""));
++    const system=CITY_RULES+"\n只模拟指定的实际地理地点；地区范围可为城市或行政区。用"+language+"书写动态。必须输出至少6条动态和3至14个居民。\n"+JSON.stringify({...ctx,publicDivineEvidence:evidence});
++    let parsed,lastError="";
++    for(let attempt=0;attempt<2;attempt++){
++      const raw=await callAI(system,[{role:"user",parts:[{text:"生成"+locality.city+"（"+locality.country+"）的居民与动态，保留持续身份。"+(lastError?" 上次校验失败："+lastError+"。请修正并返回完整JSON。":"")}]}],{languageMode:"none",maxTokens:12000,signal,logLabel:"持续居民动态"});
++      try{parsed=JSON.parse(String(typeof raw==="string"?raw:raw?.rawText).trim().replace(/^```(?:json)?\s*/i,"").replace(/\s*```$/,""));applyCityObservation(world,locality.city,locality.country,bundle.game,parsed);lastError="";break;}catch(e){lastError=e.message;}
++    }
++    if(lastError)throw Error("居民动态校验失败："+lastError);
+     const latest=await readGameData({force:true});if(leftCampaign(campaignId)||isSimulationBusy()||latest.round!==bundle.game.round||gameMinute(latest)!==gameMinute(bundle.game))throw Error("世界已推进，请刷新动态");
+-    let batch;await mutateWorldState(w=>{const next=applyCityObservation(w,location,nation,bundle.game,parsed);batch=next.livingWorld.cities.find(c=>c.id===livingCityKey(location,nation));return next});
+-    const people=new Map((parsed.people||[]).map(p=>[p.handle,p.profile?.occupation]));
+-    return {campaignId,gameDate:bundle.game.gameDate,round:bundle.game.round,minuteOfDay:bundle.game.minuteOfDay||0,language,posts:batch.posts.slice(-parsed.posts.length).map(p=>({author:p.author,handle:p.handle,about:people.get(p.handle)||"",text:p.text,minutesAgo:Math.max(0,gameMinute(bundle.game)-p.minute)})),trends:parsed.environment.localNews||[]};
++    let updated;await mutateWorldState(w=>{updated=applyCityObservation(w,locality.city,locality.country,bundle.game,parsed);return updated});
++    return {campaignId,gameDate:bundle.game.gameDate,round:bundle.game.round,minuteOfDay:bundle.game.minuteOfDay||0,language,posts:livingFeedPosts(updated,bundle.game,shown,locality),trends:parsed.environment.localNews||[]};
+   }
+   const { payload } = await runJsonTask("placeFeed", {
+     signal,
+diff --git a/src/Game/GameUI/rostraSearch.jsx b/src/Game/GameUI/rostraSearch.jsx
+index 86e6e40..ac7345c 100644
+--- a/src/Game/GameUI/rostraSearch.jsx
++++ b/src/Game/GameUI/rostraSearch.jsx
+@@ -16,6 +16,7 @@
+ 
+ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ 
++import { normalizeSociety } from "../../runtime/divineSociety.js";
+ import { loadRegionCatalog } from "../../runtime/assets.js";
+ import { formatGameDateReadable } from "../../runtime/gameDates.js";
+ import { readGameData } from "../../runtime/gameState.js";
+@@ -227,7 +228,9 @@ const regionsOnMap = (catalog, world) => {
+ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+   const world = useRuntimeState("world", selectSearchWorld);
+   const ownership = ownershipKeyOf(world);
+-  const own = useMemo(() => placeFeedPlace({ polity: country, polityKey: country }), [country]);
++  const divine=world?.livingWorld?.enabled||country==="Divine Observer";
++  const own = useMemo(() => placeFeedPlace(divine?{scope:"global"}:{ polity: country, polityKey: country }), [country,divine]);
++  const trackedCities=useMemo(()=>{const found=new Map();if(!divine)return [];for(const a of [...(world?.livingWorld?.cities||[]).map(c=>({location:c.name,country:c.country})),...normalizeSociety(world?.divineSociety).actors.filter(a=>a.kind==="person")]){if(a.location&&a.country&&a.location!==a.country){const p=placeFeedPlace({scope:"city",cityName:a.location,polity:a.country,polityKey:a.country});if(p)found.set(placeFeedPlaceKey(p),p)}}return [...found.values()]},[world,divine]);
+   const [query, setQuery] = useState("");
+   const [picked, setPicked] = useState(null);
+   const [nationwide, setNationwide] = useState(false);
+@@ -286,14 +289,14 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+     const names = new Set();
+     for (const region of regions) if (region.owner) names.add(region.owner);
+     for (const [key, record] of Object.entries(world?.polityOverrides ?? {})) names.add(String(record?.name ?? "").trim() || key);
+-    if (country) names.add(country);
++    if (country&&!divine) names.add(country);
+     return [...names].filter(Boolean);
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [regions, ownership, country]);
+-  const hits = useMemo(() => placeFeedSearch({ query, countries, regions }), [query, countries, regions]);
++  }, [regions, ownership, country, divine]);
++  const hits = useMemo(() => [...trackedCities.filter(c=>query.trim()&&[c.cityName,c.polity].some(x=>x.toLowerCase().includes(query.toLowerCase().trim()))),...placeFeedSearch({ query, countries, regions })].slice(0,12), [query,countries,regions,trackedCities]);
+ 
+-  const target = picked ?? own;
+-  const countryOfTarget = useMemo(() => (target?.scope === "region" ? placeFeedCountryOf(target) : null), [target]);
++  const target = placeFeedPlace(picked) ?? own;
++  const countryOfTarget = useMemo(() => (["region","city"].includes(target?.scope) ? placeFeedCountryOf(target) : null), [target]);
+   const place = nationwide && countryOfTarget ? countryOfTarget : target;
+   const requestKey = session && place ? placeFeedRequestKey({ ...session, place }) : "";
+   const failure = requestKey ? failed[requestKey] : undefined;
+@@ -361,7 +364,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+   // for by itself; its Refresh asks.
+   useEffect(() => {
+     if (!opened?.place) return;
+-    setPicked(opened.place);
++    setPicked(placeFeedPlace(opened.place));
+     setNationwide(false);
+     setQuery("");
+   }, [opened]);
+@@ -393,7 +396,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+   );
+   const searching = Boolean(query.trim());
+   const title = placeFeedPlaceTitle(place);
+-  const dateLong = formatGameDateReadable(session?.gameDate) || "";
++  const dateLong = (formatGameDateReadable(session?.gameDate)||"")+(divine&&session?" "+String(Math.floor((session.minuteOfDay||0)/60)).padStart(2,"0")+":"+String((session.minuteOfDay||0)%60).padStart(2,"0"):"");
+ 
+   return (
+     <div style={{ display: "flex", flexDirection: "column", minHeight: "100%" }}>
+@@ -414,7 +417,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+                 setQuery("");
+               }
+             }}
+-            placeholder="Search countries and regions"
++            placeholder={divine?"搜索城市、国家或地区":"Search countries and regions"}
+             aria-label="Search countries and regions"
+             enterKeyHint="search"
+             style={{ background: "transparent", border: "none", color: INK, flex: 1, fontFamily: "inherit", fontSize: "0.84rem", minWidth: 0, outline: "none", padding: 0 }}
+@@ -427,6 +430,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+         </label>
+       </div>
+ 
++      {divine&&!searching&&<div style={{display:"flex",flexWrap:"wrap",gap:5,padding:"0.4rem 0.85rem"}}>{trackedCities.slice(0,8).map(c=><button key={placeFeedPlaceKey(c)} type="button" style={pillButtonStyle} onClick={()=>pick(c)}>{c.cityName}</button>)}</div>}
+       {searching ? (
+         <div role="listbox" aria-label="Places">
+           {catalog === null && <div style={{ color: INK_SOFT, fontSize: "0.76rem", padding: "0.8rem 1rem" }}>Reading the map…</div>}
+@@ -445,7 +449,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+               <span style={{ minWidth: 0 }}>
+                 <span data-no-translate style={{ display: "block", fontSize: "0.84rem", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{placeFeedPlaceTitle(hit)}</span>
+                 <span style={{ color: INK_FAINT, display: "block", fontSize: "0.7rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+-                  {hit.scope !== "region" ? "Country" : hit.polity ? <span data-no-translate>{hit.polity}</span> : "Held by no country"}
++                  {hit.scope==="city" ? hit.polity : hit.scope !== "region" ? "Country" : hit.polity ? <span data-no-translate>{hit.polity}</span> : "Held by no country"}
+                 </span>
+               </span>
+             </button>
+@@ -461,7 +465,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+             </div>
+             {picked && (
+               <button type="button" className="oh-tap-row" onClick={() => { setPicked(null); setNationwide(false); }} style={{ background: "rgba(255,255,255,0.06)", border: "none", borderRadius: "999px", color: INK_SOFT, cursor: "pointer", fontFamily: "inherit", fontSize: "0.68rem", fontWeight: 700, padding: "0.32rem 0.7rem" }}>
+-                Your country
++                {divine?"全球动态":"Your country"}
+               </button>
+             )}
+             <button
+@@ -480,7 +484,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+           {/* A region turns to the whole of its country and back. */}
+           {countryOfTarget && (
+             <div role="tablist" style={{ borderBottom: `1px solid ${LINE}`, display: "flex", flex: "0 0 auto" }}>
+-              <button type="button" role="tab" aria-selected={!nationwide} className="oh-tap-row" onClick={() => setNationwide(false)} style={tabStyle(!nationwide)}><span data-no-translate>{target.regionName}</span></button>
++              <button type="button" role="tab" aria-selected={!nationwide} className="oh-tap-row" onClick={() => setNationwide(false)} style={tabStyle(!nationwide)}><span data-no-translate>{target.cityName||target.regionName}</span></button>
+               <button type="button" role="tab" aria-selected={nationwide} className="oh-tap-row" onClick={() => setNationwide(true)} style={tabStyle(nationwide)}><span data-no-translate>{countryOfTarget.polity}</span></button>
+             </div>
+           )}
+@@ -525,7 +529,7 @@ const RostraSearch = ({ shown, opened = null, country, feed, renderPost }) => {
+               <div style={{ padding: "1.1rem 1rem 1.4rem", textAlign: "center" }}>
+                 <div style={{ color: INK, fontSize: "0.86rem", fontWeight: 750 }}>Nothing has been posted here yet.</div>
+                 <div style={{ color: INK_SOFT, fontSize: "0.76rem", lineHeight: 1.45, marginTop: "0.3rem" }}>
+-                  {`Refresh to see what ordinary people in ${title} are posting.`}
++                  {place?.scope==="global"?"刷新可观察真实地点的民众动态；也可选择城市或搜索地区。":`Refresh to see what ordinary people in ${title} are posting.`}
+                 </div>
+                 <RefreshButton onClick={ask} />
+               </div>
+diff --git a/src/runtime/livingFeed.test.js b/src/runtime/livingFeed.test.js
+new file mode 100644
+index 0000000..43978ea
+--- /dev/null
++++ b/src/runtime/livingFeed.test.js
+@@ -0,0 +1,35 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {placeFeedPlace,placeFeedPlaceKey,placeFeedPlaceTitle,normalizePlaceFeedStore,createPlaceFeedBatch,placeFeedSearch} from "./placeFeed.js";
++import {chooseFeedLocality,livingFeedPosts,enableLivingWorld,applyCityObservation} from "./livingWorld.js";
++import {setDivineIdentity} from "./divineWorld.js";
++import {upsertSocietyActor} from "./divineSociety.js";
++const g={gameDate:"2016-01-01",minuteOfDay:360,round:2};
++const global=placeFeedPlace({polity:"Divine Observer"});
++test("divine identity opens global people feed, discarding legacy false country cache",()=>{
++ assert.equal(global.scope,"global");assert.equal(placeFeedPlaceKey(global),"global:people");assert.equal(placeFeedPlaceTitle(global),"全球民众动态");
++ const old=createPlaceFeedBatch({gameDate:g.gameDate,posts:[{author:"A",text:"old"}]});
++ assert.deepEqual(normalizePlaceFeedStore({places:{bad:{place:{polity:"Divine Observer"},batches:[old]}}}).places,{});
++ assert.deepEqual(placeFeedSearch({query:"Divine",countries:["Divine Observer"]}),[]);
++});
++test("global sampling uses real locality, even with empty resident database",()=>{
++ const w=enableLivingWorld(setDivineIdentity({}));
++ const rows=[{name:"Bavaria",country:"Germany"},{name:"Divine Observer",country:"Divine Observer"}];
++ assert.equal(chooseFeedLocality(w,global,g,rows).city,"Bavaria");
++ assert.throws(()=>chooseFeedLocality(w,global,g,rows.slice(1)));
++ const withActor=upsertSocietyActor(w,{id:"p",name:"A",kind:"person",location:"Shanghai",country:"China",lastUpdate:g.gameDate});
++ assert.equal(chooseFeedLocality(withActor,global,g,rows).city,"Shanghai");
++ assert.equal(chooseFeedLocality(withActor,{scope:"country",polity:"Germany"},g,rows).city,"Bavaria");
++ const city=placeFeedPlace({scope:"city",cityName:"Shanghai",polity:"China"});
++ assert.equal(placeFeedPlaceTitle(city),"Shanghai");
++ assert.deepEqual(chooseFeedLocality(w,city,g),{city:"Shanghai",country:"China"});
++});
++test("global posts aggregate actual localities and maintain timestamps",()=>{
++ let w=enableLivingWorld(setDivineIdentity({}));
++ for(const [city,country] of [["Shanghai","China"],["Rome","Italy"]]){
++ const payload={environment:{weather:"clear"},people:Array.from({length:6},(_,i)=>({name:city+i,handle:city+i,profile:{occupation:"worker",biography:"life"},activity:"working",experience:"worked"})),posts:Array.from({length:6},(_,i)=>({authorId:city+i,text:city+" post "+i,minutesAgo:i+1}))};
++ w=applyCityObservation(w,city,country,g,payload);
++ }
++ const posts=livingFeedPosts(w,{...g,minuteOfDay:720},global,{city:"Rome",country:"Italy"});
++ assert.equal(posts.length,12);assert.ok(posts.some(p=>p.about.includes("Shanghai")));assert.ok(posts.some(p=>p.about.includes("Rome")));assert.equal(posts[0].minutesAgo,361);
++});
+diff --git a/src/runtime/livingWorld.js b/src/runtime/livingWorld.js
+index a8a991e..7838824 100644
+--- a/src/runtime/livingWorld.js
++++ b/src/runtime/livingWorld.js
+@@ -47,7 +47,7 @@ export function compressActor(a,minute){
+ export function cityContext(w,city,country,g){
+  const lw=normalizeLivingWorld(w.livingWorld),key=livingCityKey(city,country),c=lw.cities.find(x=>x.id===key);
+  const people=normalizeSociety(w.divineSociety).actors.filter(a=>a.cityId===key&&a.status==="active");
+- return {city:str(city,120),country:str(country,120),date:g.gameDate,minuteOfDay:g.minuteOfDay||0,round:roundOf(g),previous:c?.observations?.at(-1)||null,people:people.slice(0,12).map(a=>({id:a.id,name:a.name,birthDate:a.birthDate,profile:a.profile,personhood:a.personhood,activity:a.activity,memories:a.memories.slice(-4),memorySummary:a.memorySummary.slice(-2),landmarkMemories:a.landmarkMemories.slice(-3)})),archived:lw.archive.filter(a=>a.cityId===key).map(a=>({id:a.id,name:a.name,handle:a.handle,occupation:a.profile?.occupation})).slice(-30)};
++ return {city:str(city,120),country:str(country,120),date:g.gameDate,minuteOfDay:g.minuteOfDay||0,round:roundOf(g),previous:c?.observations?.at(-1)||null,people:people.slice(0,12).map(a=>({id:a.id,name:a.name,handle:a.handle,birthDate:a.birthDate,profile:a.profile,personhood:a.personhood,activity:a.activity,memories:a.memories.slice(-4),memorySummary:a.memorySummary.slice(-2),landmarkMemories:a.landmarkMemories.slice(-3)})),archived:lw.archive.filter(a=>a.cityId===key).map(a=>({id:a.id,name:a.name,handle:a.handle,occupation:a.profile?.occupation})).slice(-30)};
+ }
+ export const CITY_RULES=`你模拟一个真实连续的虚构城市。以提供的城市、日期、时刻、已有居民和公开事件为依据，生成具体街区、街道、天气与光线、交通、商业、物价、公共活动和居民生活；体现当时代技术和当地文化。社会各方面同时发展，多数生活与神明无关，仅依证据响应公开神迹。返回纯JSON {"environment":{"weather":"","streets":"","transport":"","economy":"","publicLife":"","localNews":[]},"people":[{"id":"已有ID，或空字符串表示新人物","name":"","handle":"","birthDate":"YYYY-MM-DD","profile":{"biography":"","occupation":"","personality":"","values":"","beliefs":"","interests":"","goals":"","speech":""},"personhood":{"past":"","life_chapters":"","causal_history":"","family_bonds":"","habits":"","worldview":"","fears":"","hopes":"","ultimate_goal":"","long_term_goals":"","near_term_goals":"","relationships":"","speech_style":""},"activity":"","experience":"","salience":1}],"posts":[{"authorId":"已有ID或新人物handle","text":"","minutesAgo":0}]}。每次观察首次生成6至10名不同年龄职业、社会关系和经历的居民；后续优先更新已有居民，适度出现新面孔。每个居民有具体活动与实际生活事件，勿重复泛泛日常；已有身份、经历与年龄保持一致。生成8至12条自然社交动态，至少一半为独立日常，帖子作者必须来自people，严格保持当地公开信息可见性，不泄露私人记忆。不要替玩家行动。`;
+ export function applyCityObservation(world,city,country,g,payload){
+@@ -94,3 +94,27 @@ export function applyLifeUpdates(w,g,payload,expected){
+  const updates=new Map(payload.updates.map(p=>[p.id,p]));
+  return {...w,divineSociety:{...s,actors:s.actors.map(a=>{const p=updates.get(a.id);if(!p||a.lastLifeRound===r)return a;return compressActor({...a,activity:str(p.activity),lastLifeRound:r,lastUpdate:g.gameDate,memories:[...a.memories,{date:g.gameDate,minute,kind:"life",text:str(p.experience),salience:Math.max(1,Math.min(10,Number(p.salience)||3)),credibility:1}]},minute);})}};
+ }
++
++// Choose a genuine locality for broad feeds, rather than making a country or deity into a city.
++export function chooseFeedLocality(w,target,g,regions=[]){
++ const lw=normalizeLivingWorld(w.livingWorld),all=new Map();
++ const add=(city,country)=>{if(!city||!country||[city,country].some(x=>String(x).toLowerCase()==="divine observer")||placeWord(city)===placeWord(country))return;
++ const id=livingCityKey(city,country);if(!all.has(id))all.set(id,{id,city,country,last:lw.cities.find(c=>c.id===id)?.lastObservedMinute??-Infinity});};
++ for(const c of lw.cities)add(c.name,c.country);
++ for(const a of normalizeSociety(w.divineSociety).actors)if(a.kind==="person"&&a.status==="active")add(a.location,a.country);
++ const wanted=target.scope==="country"?placeWord(target.polity):"";
++ if(target.scope==="city")return {city:target.cityName,country:target.polity};
++ if(target.scope==="region")return {city:target.regionName,country:target.polity||"未归属地区"};
++ const tracked=[...all.values()].filter(c=>!wanted||placeWord(c.country)===wanted);
++ if(tracked.length)return tracked.sort((a,b)=>a.last-b.last||a.id.localeCompare(b.id))[0];
++ for(const r of regions)add(r.name,r.country);
++ const fallback=[...all.values()].filter(c=>!wanted||placeWord(c.country)===wanted);
++ if(!fallback.length)throw Error("请选择地图中的国家、地区或城市");
++ return fallback[Math.max(0,roundOf(g)-1)%fallback.length];
++}
++export function livingFeedPosts(w,g,target,locality){
++ const now=gameMinute(g),lw=normalizeLivingWorld(w.livingWorld),s=normalizeSociety(w.divineSociety);
++ const actors=new Map([...s.actors,...lw.archive].map(a=>[a.id,a]));
++ const records=lw.cities.filter(c=>target.scope==="global"||target.scope==="country"&&placeWord(c.country)===placeWord(target.polity)||c.id===livingCityKey(locality.city,locality.country));
++ return records.flatMap(c=>c.posts.filter(p=>p.minute<=now&&actors.has(p.actorId)).map(p=>({author:p.author,handle:p.handle,about:c.name+" · "+c.country+" · "+(actors.get(p.actorId)?.profile?.occupation||""),text:p.text,minutesAgo:now-p.minute}))).sort((a,b)=>a.minutesAgo-b.minutesAgo).slice(0,14);
++}
+diff --git a/src/runtime/placeFeed.js b/src/runtime/placeFeed.js
+index 7001b5a..9ce7dd8 100644
+--- a/src/runtime/placeFeed.js
++++ b/src/runtime/placeFeed.js
+@@ -52,6 +52,8 @@ export const placeFeedPlace = (raw) => {
+   const regionId = clean(raw.regionId);
+   const polity = clean(raw.polity);
+   const polityKey = clean(raw.polityKey) || polity;
++  if(raw.scope==="global"||[polity,polityKey].some(v=>v.toLowerCase()==="divine observer"))return {scope:"global",polity:"",polityKey:""};
++  if(raw.scope==="city"&&clean(raw.cityName)&&polityKey)return {scope:"city",cityName:clean(raw.cityName),polity,polityKey};
+   if (regionId) {
+     return { scope: "region", regionId, regionName: clean(raw.regionName) || regionId, polity, polityKey };
+   }
+@@ -63,6 +65,8 @@ export const placeFeedPlace = (raw) => {
+ export const placeFeedPlaceKey = (place) => {
+   const target = placeFeedPlace(place);
+   if (!target) return "";
++  if(target.scope==="global")return "global:people";
++  if(target.scope==="city")return "city:"+target.polityKey.toLowerCase()+":"+target.cityName.toLowerCase();
+   return target.scope === "region" ? `region:${target.regionId}` : `country:${target.polityKey.toLowerCase()}`;
+ };
+ 
+@@ -185,6 +189,7 @@ export const emptyPlaceFeedStore = () => ({ version: 1, places: {} });
+ export const normalizePlaceFeedStore = (raw) => {
+   const store = emptyPlaceFeedStore();
+   for (const entry of Object.values(isRecord(raw?.places) ? raw.places : {})) {
++    if([entry?.place?.polity,entry?.place?.polityKey].some(v=>clean(v).toLowerCase()==="divine observer"))continue;
+     const place = placeFeedPlace(entry?.place);
+     const key = placeFeedPlaceKey(place);
+     const batches = (Array.isArray(entry?.batches) ? entry.batches : []).map(normalizeBatch).filter(Boolean);
+@@ -261,6 +266,7 @@ export const placeFeedSearch = ({ query = "", countries = [], regions = [], limi
+   const seen = new Set();
+   for (const name of Array.isArray(countries) ? countries : []) {
+     const polity = clean(name);
++    if(polity.toLowerCase()==="divine observer")continue;
+     const score = rank(polity);
+     if (score < 0 || seen.has(`country:${polity.toLowerCase()}`)) continue;
+     seen.add(`country:${polity.toLowerCase()}`);
+@@ -285,6 +291,8 @@ export const placeFeedSearch = ({ query = "", countries = [], regions = [], limi
+ export const placeFeedPlaceTitle = (place) => {
+   const target = placeFeedPlace(place);
+   if (!target) return "";
++  if(target.scope==="global")return "全球民众动态";
++  if(target.scope==="city")return target.cityName;
+   return target.scope === "region" ? target.regionName : target.polity;
+ };
+ 
+-- 
+2.53.0.windows.1
+
